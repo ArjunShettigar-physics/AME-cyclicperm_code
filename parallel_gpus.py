@@ -1,0 +1,252 @@
+
+
+import numpy as np
+from numba import cuda
+import numba
+from mpi4py import MPI
+from itertools import combinations, product
+
+
+N = 20          # total qudits  (must be even)
+D = 7        # local dimension  (must be prime)
+
+
+M        = N // 2        # half-system size  (= n)
+NUM_FREE = M - 1         # free params in row 1  (= m-1)
+
+BATCH = 65536
+
+
+comm   = MPI.COMM_WORLD
+rank   = comm.Get_rank()  # The np -2 runs two instances of this code. this line gives a number to each instance-its rank-0 and 1
+size   = comm.Get_size() # it is the number k in the .sh file ---> -np k. Our case k=2. The cluster has 2 V100's so this is fine
+n_gpus = len(cuda.gpus)  # will be 2 since the cluster has 2 V100
+cuda.select_device(rank % n_gpus) #each rank gets its V100
+
+
+#this function prepares the subset of 
+#generating rows which are a constant away from all possible generating rows
+def generate_canonical_rows(nf, p): #nf is the length of the generatinf row- form 2m tensor, nf=m-1, p is the local dimension
+    rows = []
+    for k in range(nf):                          # k = index of leading one
+        n_tail = nf - k - 1                      # free positions after the 1
+        for tail in product(range(p), repeat=n_tail):
+            rows.append([0] * k + [1] + list(tail))
+    return np.array(rows, dtype=np.int32)        # (TOTAL, nf)
+
+_all_vals = generate_canonical_rows(NUM_FREE, D)
+TOTAL     = len(_all_vals)   
+
+
+
+_K_list = [k for k in combinations(range(N), M) if 0 in k]
+_all_K  = np.array(_K_list, dtype=np.int32)           
+_all_C  = np.zeros_like(_all_K)
+for _s, _row in enumerate(_K_list):
+    _all_C[_s] = sorted(set(range(N)) - set(_row))
+
+NUM_SUBSETS = _all_K.shape[0]   
+
+#copies the numpy array from CPU RAM to GPU device
+d_K = cuda.to_device(_all_K) 
+d_C = cuda.to_device(_all_C)
+
+
+
+@cuda.jit  #ensures the python code is compiled in a GPU
+def ame_kernel(matrices, K_idx, C_idx, flags, p, n_mats, n_subs, m):
+    
+    tid = cuda.grid(1) #allocates a number to each submatrix- allocating it to one core
+    if tid >= n_mats * n_subs:
+        return
+
+    mat_id = tid // n_subs
+    sub_id = tid  % n_subs
+
+  
+    L = cuda.local.array((M, M), dtype=numba.int32)
+    for i in range(m):
+        ri = K_idx[sub_id, i]
+        for j in range(m):
+            ci = C_idx[sub_id, j]
+            L[i, j] = matrices[mat_id, ri, ci] % p
+
+    # Gaussian elimination over GF(p)
+    # p² mulriplication guarantees that (a-b*c+pp)%p>=0 when b,c<p
+    pp = p * p
+    rk = numba.int32(0)
+
+    for c in range(m):
+        # Find pivot in column c at or below current row rk
+        piv = numba.int32(-1)
+        for row in range(rk, m):
+            if L[row, c] != 0:
+                piv = row
+                break
+        if piv < 0:
+            continue                    # free column, hence rank stays the same
+
+        # Bring pivot row up to position rk
+        if piv != rk:
+            for col in range(m):
+                tmp         = L[rk,  col]
+                L[rk,  col] = L[piv, col]
+                L[piv, col] = tmp
+
+        # Modular inverse via Fermat gives inverse of a as a^(p-2) mod p
+        inv = numba.int32(1)
+        b   = numba.int32(L[rk, c])
+        e   = numba.int32(p - 2)
+        while e:
+            if e & 1:
+                inv = (inv * b) % p
+            b  = (b * b) % p
+            e >>= 1
+
+        # Scale pivot row to make pivot=1
+        for col in range(m):
+            L[rk, col] = (L[rk, col] * inv) % p
+
+        # Make elements of all other rows of that column 0
+        for row in range(m):
+            if row != rk and L[row, c] != 0:
+                fac = numba.int32(L[row, c])
+                for col in range(m):
+                    L[row, col] = (L[row, col] - fac * L[rk, col] + pp) % p
+
+        rk += 1
+        if rk == m:
+            break       # already full rank so no need to continue
+
+    flags[mat_id, sub_id] = numba.int8(rk == m) # if rank is full, i.e., m, then this is 1. Else it is 0
+
+
+
+@cuda.jit
+def reduce_kernel(flags, mask, n_mats, n_subs):
+    
+    #mask[mat] = 1  iff  ALL flags[mat, 0…n_subs-1] == 1  (AME condition).
+    
+    mat_id = cuda.grid(1)
+    if mat_id >= n_mats:
+        return
+    ok = numba.int8(1)
+    for s in range(n_subs):
+        if flags[mat_id, s] == 0:
+            ok = numba.int8(0)
+            break
+    mask[mat_id] = ok
+
+
+#Builds matrices- takes a list of genearting rows as input and gives out a list of matrices
+def build_matrices(vals, n, d):
+    B  = len(vals)
+    nf = vals.shape[1]         
+    A  = np.zeros((B, n, n), dtype=np.int32)
+
+
+    A[:, 0, 1:] = 1
+
+    
+    for idx in range(nf):
+        j  = 2 + idx
+        jm = n - 1 - idx
+        A[:, 1, j ] = vals[:, idx]
+        A[:, 1, jm] = vals[:, idx]
+
+   
+    for i in range(2, n):
+        if n - i - 1 > 0:
+            A[:, i, i + 1:] = A[:, 1, 2 : n - i + 1]
+
+   
+    iu = np.triu_indices(n, k=1)
+    A[:, iu[1], iu[0]] = A[:, iu[0], iu[1]]
+
+    return A % d
+
+
+def main():
+    
+    per_rank = (TOTAL + size - 1) // size #number of matrices in each rank
+    my_start = rank * per_rank #the matricex index beginning allocated to each rank
+    my_end   = min(my_start + per_rank, TOTAL) #the final matrix index allocated to the rank
+    my_n     = max(my_end - my_start, 0) #total matrices allocated to the rank
+
+    if rank == 0:
+        print(f"{'─'*62}")
+        print(f"  AME({N},{D}) GPU search  [canonical form]")
+        print(f"  Total canonical matrices : {TOTAL:>15,}")
+        print(f"  MPI ranks                : {size:>15,}")
+        print(f"  Matrices / rank          : {per_rank:>15,}")
+        print(f"  GPUs visible             : {n_gpus:>15,}")
+        print(f"  Batch size               : {BATCH:>15,}")
+        print(f"  Bipartitions / matrix    : {NUM_SUBSETS:>15,}")
+        print(f"  (Row 0 fixed = 1, 0∈K only, canonical row 1)")
+        print(f"{'─'*62}", flush=True)
+
+    # Preallocate GPU space before the main code runs (reused across batches)
+    d_mats  = cuda.device_array((BATCH, N, N),        dtype=np.int32)
+    d_flags = cuda.device_array((BATCH, NUM_SUBSETS), dtype=np.int8)
+    d_mask  = cuda.device_array((BATCH,),             dtype=np.int8)
+
+    TPB      = 256 #in each batch makes blocks of 256 threads-the gpu function allocates these many threades to 1 SM at a time
+    my_vals  = _all_vals[my_start:my_end]   # this rank's slice of canonical vectors
+    ame_list = []
+
+    for bs in range(0, my_n, BATCH):  #divides each rank into bactches of size BATCH. these many blank spaces are kept in the V100 as per the above lines cuda.devicearray
+        be   = min(bs + BATCH, my_n)
+        nb   = be - bs                      
+        vals = my_vals[bs:be]
+
+        # building batch of adjacency matrices in CPU
+        h_mats = build_matrices(vals, N, D)
+
+        # Upload matrices to GPU
+        d_mats[:nb].copy_to_device(h_mats)
+
+        # Grid sizes for batch
+        bpg_k = (nb * NUM_SUBSETS + TPB - 1) // TPB  #no of slices each of size tpb among all matrices and ther submatrices
+        bpg_r = (nb               + TPB - 1) // TPB  #no of slices each of size tpb among all matrices
+
+        # rank all bipartitions for every matrix (for GPU)
+        ame_kernel[bpg_k, TPB](
+            d_mats, d_K, d_C, d_flags, D, nb, NUM_SUBSETS, M
+        )   #[a,b] here a is the total number of slices and b is the size of each slice-each slice is allocated to core
+
+        
+        reduce_kernel[bpg_r, TPB](d_flags, d_mask, nb, NUM_SUBSETS)
+
+        cuda.synchronize() #the cpu waits for the gpu to complete the previous tasks of amekernel and reduce kernel for that batch
+
+        # Collect hits
+        h_mask = d_mask[:nb].copy_to_host() #copies back from GPU to CPU ram
+        hits   = np.where(h_mask)[0]
+        if hits.size:
+            for h in hits:
+                ame_list.append(h_mats[h].copy())
+            print(f"  [rank {rank:02d}] *** {hits.size} AME matrix(ces) found! ***",
+                  flush=True)
+
+        # Progress report
+        if rank == 0 and (bs // BATCH) % 10 == 0:
+            pct = 100.0 * be / my_n
+            print(f"  [rank 00] {be:>10,} / {my_n:,}  ({pct:6.2f}%)", flush=True)
+
+    # Gather results at rank 0
+    all_ame = comm.gather(ame_list, root=0)
+
+    if rank == 0:
+        combined = [m for sublist in all_ame for m in sublist]
+        print(f"\n{'─'*62}")
+        print(f"  DONE — found {len(combined)} AME({N},{D}) graph state(s).")
+        if combined:
+            out   = np.stack(combined)
+            fname = f"ame_{N}_{D}_generators.npy"
+            np.save(fname, out)
+            print(f"  Saved {out.shape} array  →  {fname}")
+        print(f"{'─'*62}")
+
+
+if __name__ == "__main__":
+    main()
