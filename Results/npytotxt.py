@@ -1,7 +1,7 @@
 import numpy as np
 
-input_path = "ame_18_5_okayfinal.npy"
-output_path = "ame_18_5_okayfinal.txt"
+input_path = "ame_18_5_generators.npy"
+output_path = "ame_18_5_generators.txt"
 
 data = np.load(input_path, allow_pickle=True)
 
