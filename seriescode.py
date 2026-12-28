@@ -19,7 +19,7 @@ def generate_canonical_rows(nf, p): #nf is the length of the generatinf row- for
 
 
 def make_bipartitions(n, m): #here we make the bipartitions of n into m and n-m--->here m=n/2 
-    K_list = [k for k in combinations(range(n), m) if 0 in k] #gives a list of tuples which contain nCm possible combinations of choosing n things our of 1,2,...,n-1-this forms our rows
+    K_list = [k for k in combinations(range(n), m) if 0 in k] #gives a list of tuples which contain nCm possible combinations of choosing m things out of 0,1,2,...,n-1-this forms our rows
     K = np.array(K_list, dtype=np.int32) # convertes everything in K to np array
     C = np.zeros_like(K) #gives all 0 np array of same shape and size as K
     for s, row in enumerate(K_list): #gives idexing to each element of Klist, s is the index and row is the element(tuple)
